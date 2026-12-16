@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { beginChatTrace, type ChatTrace } from '@/lib/observability/observe.mjs';
 import { z } from 'zod';
 import { chatWithFallback, AllProvidersUnavailableError, type ChatMessage } from '@/lib/providers';
 import { getEmergencyInfo } from '@/lib/safety/emergency-numbers';
@@ -92,6 +93,18 @@ const PRESET_TO_ALIAS: Record<string, string> = {
 };
 
 export async function POST(request: NextRequest) {
+  const trace = beginChatTrace();
+  let status = 500;
+  try {
+    const response = await handleChat(request, trace);
+    status = response.status;
+    return response;
+  } finally {
+    trace.finish(status);
+  }
+}
+
+async function handleChat(request: NextRequest, trace: ChatTrace) {
   const routeStartedAt = Date.now();
   const ip = getClientIp(request);
   const user = authenticateRequest(request);
@@ -172,10 +185,10 @@ export async function POST(request: NextRequest) {
     // risk class and a system-prompt augmentation that pins policy.
     let safetyDecision: ReturnType<typeof preCheck> | null = null;
     if (lastUserMessage) {
-      safetyDecision = preCheck({
+      safetyDecision = trace.sync('safety.pre', () => preCheck({
         text: cleanUserContent,
         countryCode,
-      });
+      }));
 
       console.log(
         `[Chat] route.safety.preCheck ${JSON.stringify({
@@ -229,7 +242,7 @@ export async function POST(request: NextRequest) {
     let insufficientEvidence = false;
     if (lastUserMessage) {
       if (ragHybridEnabled()) {
-        const grounded = await retrieveAndGround(cleanUserContent);
+        const grounded = await trace.async('rag.retrieve', () => retrieveAndGround(cleanUserContent));
         ragMode = grounded.mode;
         ragCorpusVersion = grounded.corpusVersion;
         if (grounded.mode === 'grounded') {
@@ -241,10 +254,10 @@ export async function POST(request: NextRequest) {
           insufficientEvidence = true; // may defer below
         } else {
           // disabled / kb-fallback → keyword KB keeps the pipeline non-empty
-          ragContext = buildRAGContext(cleanUserContent);
+          ragContext = trace.sync('rag.keyword', () => buildRAGContext(cleanUserContent));
         }
       } else {
-        ragContext = buildRAGContext(cleanUserContent);
+        ragContext = trace.sync('rag.keyword', () => buildRAGContext(cleanUserContent));
       }
     }
     console.log(
@@ -702,7 +715,7 @@ export async function POST(request: NextRequest) {
 
     let providerResponse: { content: string; provider: string; model: string };
     try {
-      providerResponse = await chatWithFallback(augmentedMessages, model);
+      providerResponse = await trace.async('model.generate', () => chatWithFallback(augmentedMessages, model));
     } catch (chainErr: any) {
       const isUnavailable =
         chainErr instanceof AllProvidersUnavailableError;
@@ -740,7 +753,7 @@ export async function POST(request: NextRequest) {
       ? safetyDecision.riskClass
       : (isEmergency ? 'R5' : 'R0');
 
-    const post = postCheck({
+    const post = trace.sync('safety.post', () => postCheck({
       response: providerResponse.content,
       riskClass,
       emergency: emergencyInfo,
@@ -749,7 +762,7 @@ export async function POST(request: NextRequest) {
       // routes the user to emergency services, and a GP referral on
       // top of it is misdirection (e.g. on a suspected MI).
       isEmergencyTemplatePath: isEmergency,
-    });
+    }));
 
     // Prepend the emergency banner so the user always sees the safety
     // floor first, then the LLM's medical reasoning underneath.
@@ -808,7 +821,7 @@ export async function POST(request: NextRequest) {
     // silently drops the answer (hard refusals remain the safety floor's job).
     let groundedness: number | null = null;
     if (groundedActive && finalContent && shouldCheckFaithfulness(riskClass)) {
-      const fc = await checkFaithfulness(finalContent, ragChunks);
+      const fc = await trace.async('rag.faithfulness', () => checkFaithfulness(finalContent, ragChunks));
       groundedness = fc.groundedness;
       if (groundedness !== null && groundedness < 0.5) {
         finalContent +=
