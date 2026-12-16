@@ -2,6 +2,8 @@
 
 Status: proposed phase 1 foundation, disabled by default; not a clinical certification.
 
+**Continuing implementation?** Read the [Claude Code / engineering handoff](HANDOFF.md) for verified CI status, prioritized tasks, acceptance criteria and the continuation prompt.
+
 ## Architecture
 
 ```mermaid
